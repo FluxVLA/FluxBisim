@@ -13,23 +13,39 @@
 # limitations under the License.
 """Evaluation entry point for Isaac Sim with a ROS bridge.
 
-Launches Isaac Sim in headless mode, bridges observations/actions between the
-simulator and a VLA policy over ROS, and runs a configurable number of
+Launches Isaac Sim in headless or GUI mode, bridges observations/actions
+between the simulator and a VLA policy over ROS, and runs configurable
 evaluation episodes for a given task.
 """
 
+import os
+
 from omni.isaac.kit import SimulationApp
 
-sim_app = SimulationApp({'headless': True})
+from rendering import RendererConfig, should_render_action, \
+    validate_render_interval
+
+headless = os.environ.get('FLUXBISIM_HEADLESS', '1').lower() not in {
+    '0', 'false', 'no'
+}
+renderer_config = RendererConfig.from_env()
+sim_app = SimulationApp(
+    renderer_config.simulation_app_options(headless),
+    experience=renderer_config.experience(),
+)
 
 import argparse  # noqa: E402
-import os  # noqa: E402
+import carb  # noqa: E402
 import signal  # noqa: E402
 import sys  # noqa: E402
+import threading  # noqa: E402
+import time  # noqa: E402
 import traceback  # noqa: E402
 
 import cv2  # noqa: E402
 import numpy as np  # noqa: E402
+import omni.replicator.core as rep  # noqa: E402
+import omni.usd  # noqa: E402
 import rootutils  # noqa: E402
 import rospy  # noqa: E402
 import yaml  # noqa: E402
@@ -42,6 +58,27 @@ rootutils.setup_root(__file__, pythonpath=True)
 from isaacsim.core.utils.types import ArticulationAction  # noqa: E402
 
 from envs import IsaacsimEnv  # noqa: E402
+
+
+renderer_settings = carb.settings.get_settings()
+
+
+def apply_renderer_settings():
+    """Apply and verify renderer state before camera products are created."""
+    renderer_config.apply(
+        renderer_settings,
+        rep.settings,
+        omni.usd.get_context().get_stage(),
+    )
+
+
+apply_renderer_settings()
+sim_app.update()
+
+
+class SparseRenderError(RuntimeError):
+    """Raised when a sparse render cannot be matched to the current state."""
+
 
 # Mapping from internal camera names to ROS topic prefixes.
 CAMERA_NAME_TO_TOPIC = {
@@ -128,6 +165,9 @@ class IsaacSimROSBridge:
         num_episodes: int,
         save_images: bool,
         chunk_size: int,
+        realtime: bool,
+        control_rate: float,
+        render_interval: int,
     ):
         """Initialize the ROS node, the Isaac Sim environment and IO buffers.
 
@@ -137,9 +177,14 @@ class IsaacSimROSBridge:
             num_episodes: Total number of episodes to evaluate.
             save_images: If True, save head-camera frames to disk.
             chunk_size: Number of actions contained in one VLA action chunk.
+            realtime: Pace action execution against wall-clock time.
+            control_rate: Wall-clock action rate used in realtime mode.
+            render_interval: Render every Nth action in Path Tracing mode.
         """
         rospy.init_node('isaacsim_ros_bridge', anonymous=True)
-        self.rate = rospy.Rate(10)
+        self.realtime = realtime
+        self.control_rate = control_rate
+        self.rate = rospy.Rate(control_rate) if realtime else None
 
         with open(config_path, 'r', encoding='utf-8') as f:
             self.config = yaml.safe_load(f)
@@ -151,13 +196,29 @@ class IsaacSimROSBridge:
         self.num_episodes = num_episodes
         self.save_images = save_images
         self.chunk_size = chunk_size
+        self.render_interval = render_interval
+        self.sparse_rendering = render_interval > 1
 
-        self.env = IsaacsimEnv(self.config)
+        # Buffer trajectory points by action index. In fast mode this event
+        # wakes the loop as soon as a ROS callback adds a command, instead of
+        # polling or sleeping at a fixed control rate.
+        self.pending_joint_commands = {}
+        self.current_chunk_id = None
+        self.executed_chunk_actions = 0
+        self.current_chunk_started_at = None
+        self.command_event = threading.Event()
+
+        self.env = IsaacsimEnv(
+            self.config,
+            before_camera_init=apply_renderer_settings,
+        )
         self.env.reset()
 
-        # Warm up the simulator so that rendered frames are stable.
-        for _ in range(60):
-            self.env.world.step(render=True)
+        self._warm_up_environment()
+        renderer_config.verify(
+            renderer_settings,
+            omni.usd.get_context().get_stage(),
+        )
 
         self.cv_bridge = CvBridge()
 
@@ -174,15 +235,45 @@ class IsaacSimROSBridge:
         self._setup_publishers()
         self._setup_subscribers()
 
-        # Pending commands keyed by action index inside the current chunk.
-        self.pending_joint_commands = {}
-        self.current_chunk_id = None
-        self.executed_chunk_actions = 0
-
         self.left_joint_names = [f"llink{i}" for i in range(1, 8)]
         self.right_joint_names = [f"rlink{i}" for i in range(1, 8)]
 
         rospy.loginfo('Isaac Sim ROS bridge initialized')
+
+    @staticmethod
+    def _reset_path_tracing_accumulation():
+        """Reset PT history so one sparse render represents the current state."""
+        if renderer_config.path_tracing:
+            omni.usd.get_context().reset_renderer_accumulation()
+
+    def _warm_up_environment(self):
+        """Stabilize physics while limiting expensive Path Tracing renders."""
+        render_frames = (
+            renderer_config.path_tracing_warmup_frames
+            if renderer_config.path_tracing else 60)
+        for _ in range(60 - render_frames):
+            self.env.world.step(render=False)
+        for _ in range(render_frames):
+            self._reset_path_tracing_accumulation()
+            self.env.world.step(render=True)
+
+    def _camera_frame_counters(self):
+        """Return each camera's completed rendering-frame counter."""
+        return {
+            camera.name: camera.get_current_frame().get('rendering_frame')
+            for camera in self.env.cameras
+        }
+
+    def _verify_camera_advance(self, before):
+        """Fail if a requested sparse render did not update every camera."""
+        for camera in self.env.cameras:
+            previous = before.get(camera.name)
+            current = camera.get_current_frame().get('rendering_frame')
+            if (previous is None or current is None
+                    or int(current) <= int(previous)):
+                raise SparseRenderError(
+                    f'Camera {camera.name} did not advance across sparse '
+                    f'render: before={previous}, after={current}')
 
     # ------------------------------------------------------------------
     # ROS setup
@@ -468,6 +559,7 @@ class IsaacSimROSBridge:
                 self.current_chunk_id = chunk_id
                 self.executed_chunk_actions = 0
                 self.pending_joint_commands.clear()
+                self.current_chunk_started_at = time.perf_counter()
             elif chunk_id != self.current_chunk_id:
                 rospy.logwarn(
                     f"Ignoring {arm_name} command for chunk {chunk_id}; "  # noqa: E702
@@ -484,6 +576,7 @@ class IsaacSimROSBridge:
             action_commands = self.pending_joint_commands.setdefault(
                 action_idx, {})
             action_commands[arm_key] = joint_positions.copy()
+            self.command_event.set()
         except Exception as e:
             rospy.logwarn(f"Error processing {arm_name} joint state: {e}")
             rospy.logwarn(traceback.format_exc())
@@ -528,7 +621,24 @@ class IsaacSimROSBridge:
             ]
             try:
                 self.env.robot.apply_action(action)
-                self.env.world.step(render=True)
+                render_this_step = should_render_action(
+                    action_idx, self.render_interval)
+                frames_before = (
+                    self._camera_frame_counters()
+                    if self.sparse_rendering and render_this_step else None)
+                if render_this_step and renderer_config.path_tracing:
+                    renderer_config.verify(
+                        renderer_settings,
+                        omni.usd.get_context().get_stage(),
+                    )
+                    self._reset_path_tracing_accumulation()
+                self.env.world.step(render=render_this_step)
+                if frames_before is not None:
+                    self._verify_camera_advance(frames_before)
+            except SparseRenderError:
+                # Physics has already advanced, so retrying would duplicate
+                # the action and corrupt the evaluation trajectory.
+                raise
             except Exception as e:
                 rospy.logwarn(f"Failed to apply joint action: {e}")
                 rospy.logwarn(traceback.format_exc())
@@ -540,12 +650,22 @@ class IsaacSimROSBridge:
             chunk_completed = self.executed_chunk_actions >= self.chunk_size
             completed_chunk_id = self.current_chunk_id if chunk_completed else None
             if chunk_completed:
+                elapsed = time.perf_counter() - self.current_chunk_started_at
+                step_rate = self.chunk_size / max(elapsed, 1e-9)
+                rospy.loginfo(
+                    f"Chunk {completed_chunk_id} executed {self.chunk_size} "
+                    f"actions with {self.chunk_size // self.render_interval} "
+                    f"renders in {elapsed:.3f}s "
+                    f"({step_rate:.1f} steps/s)")
                 self.pending_joint_commands.clear()
                 self.current_chunk_id = None
                 self.executed_chunk_actions = 0
+                self.current_chunk_started_at = None
 
             return True, chunk_completed, completed_chunk_id
 
+        except SparseRenderError:
+            raise
         except Exception as e:
             rospy.logwarn(f"Error in apply_received_joint_states: {e}")
             rospy.logwarn(traceback.format_exc())
@@ -560,6 +680,39 @@ class IsaacSimROSBridge:
         self.pending_joint_commands.clear()
         self.current_chunk_id = None
         self.executed_chunk_actions = 0
+        self.current_chunk_started_at = None
+        self.command_event.clear()
+
+    def _next_action_ready(self):
+        """Return whether both arms of the next action are buffered."""
+        if self.current_chunk_id is None:
+            return False
+        commands = self.pending_joint_commands.get(
+            self.executed_chunk_actions, {})
+        return commands.get('left') is not None and commands.get(
+            'right') is not None
+
+    def _pace_loop(self, action_applied=False):
+        """Pace realtime mode or wait efficiently for a fast-mode command."""
+        if self.rate is not None:
+            self.rate.sleep()
+            return
+
+        if action_applied:
+            return
+
+        # Avoid a busy loop while the policy is performing inference. Clear
+        # before checking the predicate so a racing callback wakes us.
+        self.command_event.clear()
+        if not self._next_action_ready():
+            self.command_event.wait(timeout=0.1)
+
+    def _needs_observation(self, action_applied, chunk_completed):
+        """Return whether this iteration needs sensor collection."""
+        if not self.sparse_rendering:
+            return True
+        return chunk_completed or (
+            not action_applied and self.current_chunk_id is None)
 
     def reset_environment(self):
         """Reset the simulation environment and wait for it to stabilize."""
@@ -575,8 +728,11 @@ class IsaacSimROSBridge:
                 os.makedirs(self.head_cam_save_dir, exist_ok=True)
                 self.head_cam_frame_count = 0
 
-            for _ in range(60):
-                self.env.world.step(render=True)
+            self._warm_up_environment()
+            renderer_config.verify(
+                renderer_settings,
+                omni.usd.get_context().get_stage(),
+            )
 
             rospy.loginfo('Environment reset complete')
 
@@ -646,8 +802,16 @@ class IsaacSimROSBridge:
 
     def run(self):
         """Run the evaluation loop until the episode budget is exhausted."""
+        execution_mode = (
+            f"realtime ({self.control_rate:g} Hz)"
+            if self.realtime else "fast lockstep (no wall-clock rate limit)")
         rospy.loginfo(f"Starting evaluation: max_steps={self.max_steps}, "
-                      f"num_episodes={self.num_episodes}")
+                      f"num_episodes={self.num_episodes}, "
+                      f"mode={execution_mode}, "
+                      f"renderer={renderer_config.mode}, "
+                      f"render_interval={self.render_interval}, "
+                      f"path_tracing_spp="
+                      f"{renderer_config.path_tracing_spp}")
 
         episode = 0
         step = 0
@@ -660,11 +824,14 @@ class IsaacSimROSBridge:
             try:
                 action_applied, chunk_completed, completed_chunk_id = (
                     self.apply_received_joint_states())
-                obs = self.env.get_observation()
+                needs_observation = self._needs_observation(
+                    action_applied, chunk_completed)
+                obs = self.env.get_observation() if needs_observation else None
                 timestamp = None
 
                 if action_applied:
-                    self.save_head_cam_image(obs)
+                    if obs is not None:
+                        self.save_head_cam_image(obs)
                     step += 1
 
                 if chunk_completed:
@@ -684,7 +851,7 @@ class IsaacSimROSBridge:
                             statistics_printed = True
                             break
 
-                        self.rate.sleep()
+                        self._pace_loop()
                         continue
 
                     if step >= self.max_steps:
@@ -705,7 +872,7 @@ class IsaacSimROSBridge:
                             statistics_printed = True
                             break
 
-                        self.rate.sleep()
+                        self._pace_loop()
                         continue
 
                     timestamp = rospy.Time.now()
@@ -713,20 +880,24 @@ class IsaacSimROSBridge:
                     self.publish_joint_states(obs, timestamp)
                     self.publish_chunk_done(completed_chunk_id)
 
-                if timestamp is None:
+                if obs is not None and timestamp is None:
                     timestamp = rospy.Time.now()
                     self.publish_images(obs, timestamp)
                     self.publish_joint_states(obs, timestamp)
 
-                self.rate.sleep()
+                self._pace_loop(action_applied=action_applied)
 
             except rospy.ROSInterruptException:
                 rospy.loginfo('ROS interrupt received, exiting ...')
                 break
+            except SparseRenderError as e:
+                rospy.logerr(f'Fatal sparse-render synchronization error: {e}')
+                rospy.logerr(traceback.format_exc())
+                raise
             except Exception as e:
                 rospy.logerr(f"Error in main loop: {e}")
                 rospy.logerr(traceback.format_exc())
-                self.rate.sleep()
+                self._pace_loop()
 
         if success_list and not statistics_printed:
             rospy.loginfo('Printing statistics before exit:')
@@ -814,7 +985,41 @@ def main():
         default=32,
         help='Fixed number of actions in each VLA action chunk',
     )
+    parser.add_argument(
+        '--realtime',
+        action='store_true',
+        help='Pace actions against wall-clock time (disabled by default)',
+    )
+    parser.add_argument(
+        '--control-rate',
+        type=float,
+        default=10.0,
+        help='Action rate used only with --realtime (default: 10 Hz)',
+    )
+    parser.add_argument(
+        '--render-interval',
+        type=int,
+        default=1,
+        help=(
+            'Render every Nth action. Values above 1 are supported only '
+            'for fast headless Path Tracing; use the chunk size to render '
+            'once at each policy boundary.'),
+    )
     args = parser.parse_args()
+
+    if args.control_rate <= 0:
+        parser.error('--control-rate must be positive')
+    try:
+        validate_render_interval(
+            args.chunk_size,
+            args.render_interval,
+            renderer_config.path_tracing,
+            args.realtime,
+            headless,
+            args.save_images,
+        )
+    except ValueError as exc:
+        parser.error(str(exc))
 
     signal.signal(signal.SIGINT, signal_handler)
     signal.signal(signal.SIGTERM, signal_handler)
@@ -862,6 +1067,9 @@ def main():
             num_episodes=args.num_episodes,
             save_images=args.save_images,
             chunk_size=args.chunk_size,
+            realtime=args.realtime,
+            control_rate=args.control_rate,
+            render_interval=args.render_interval,
         )
         bridge.run()
     except KeyboardInterrupt:
