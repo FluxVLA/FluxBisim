@@ -171,6 +171,31 @@ PYTHON_BIN=/path/to/install_dir/isaac-sim-4.5.0/python.sh \
 
 Set `FLUXBISIM_HEADLESS=0` to launch Isaac Sim with its GUI.
 
+#### Sparse Path Tracing
+
+Path Tracing is opt-in. To advance all 32 physics actions but render only the
+final action in each policy chunk:
+
+```bash
+FLUXBISIM_RENDERER=pathtracing \
+FLUXBISIM_PT_SPP=4 \
+PYTHON_BIN=/path/to/install_dir/isaac-sim-4.5.0/python.sh \
+  ./fluxbisim_benchmark.sh pick_place_banana --render-interval 32
+```
+
+`FLUXBISIM_PT_SPP` accepts 1–128 samples per pixel. The optional
+`FLUXBISIM_PT_DENOISER` flag enables or disables the OptiX denoiser, and
+`FLUXBISIM_PT_WARMUP_FRAMES` controls how many of the 60 reset stabilization
+steps are rendered (default: 8).
+
+Sparse rendering is limited to fast, headless Path Tracing with image saving
+disabled. FluxBisim resets Path Tracing accumulation before each requested
+render, requires the render interval to divide the action chunk size, and
+checks that all camera frame counters advance before publishing the boundary
+observation. Skipping intermediate renders changes the policy's visual input;
+benchmark task success rates for a checkpoint before using this mode for
+reported results.
+
 ## 🙏 Acknowledgements
 
 This project builds on the contributions of the following open-source projects and communities: [YCB Benchmark](https://www.ycbbenchmarks.com/), [Lightwheel SimReady](https://simready.com/), [X-Humanoid ArtVIP](https://huggingface.co/datasets/X-Humanoid/ArtVIP), and [Nvidia Omniverse USD](https://docs.omniverse.nvidia.com/usd/latest/index.html). If we missed your project or contribution, please open an issue or pull request so we can properly acknowledge it.

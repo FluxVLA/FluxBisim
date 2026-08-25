@@ -35,9 +35,17 @@ class IsaacsimEnv:
     minimal ``reset`` / ``step`` / ``get_observation`` API.
     """
 
-    def __init__(self, cfg):
-        """Build the environment from a parsed YAML configuration dictionary."""
+    def __init__(self, cfg, before_camera_init=None):
+        """Build the environment from a parsed YAML configuration dictionary.
+
+        Args:
+            cfg: Parsed environment configuration.
+            before_camera_init: Optional callback run after the World and
+                scene are created but before camera render products are
+                initialized.
+        """
         self.cfg = cfg
+        self.before_camera_init = before_camera_init
         self.cameras = []
         self.task_name = None
         self.task = None
@@ -140,6 +148,8 @@ class IsaacsimEnv:
         self.robot.init_robot(self.world)
 
         self.init_objects()
+        if self.before_camera_init is not None:
+            self.before_camera_init()
         self.init_cameras()
 
     def reset(self):
@@ -179,6 +189,34 @@ class IsaacsimEnv:
 
         return {'dof_pos': dof_pos}
 
+    @staticmethod
+    def get_camera_rgb(camera):
+        """Return a validated HxWx3 camera frame.
+
+        RTX annotators can expose a complete image as a flat buffer during
+        startup. Reshape complete buffers and reject incomplete frames.
+        """
+        rgba = np.asarray(camera.get_current_frame().get('rgba'))
+        width, height = camera.get_resolution()
+        if rgba.ndim == 1:
+            if rgba.size == height * width * 4:
+                rgba = rgba.reshape(height, width, 4)
+            elif rgba.size == height * width * 3:
+                rgba = rgba.reshape(height, width, 3)
+            else:
+                raise ValueError(
+                    f'incomplete RGBA buffer shape={rgba.shape}, '
+                    f'size={rgba.size}, expected '
+                    f'{height * width * 4} values')
+        if (rgba.ndim != 3
+                or rgba.shape[0] != height
+                or rgba.shape[1] != width
+                or rgba.shape[2] < 3):
+            raise ValueError(
+                f'invalid RGBA image shape={rgba.shape}, expected '
+                f'({height}, {width}, 3+)')
+        return rgba[:, :, :3].copy()
+
     def get_observation(self):
         """Collect the current observation (camera frames, object and robot poses)."""
         obs = {}
@@ -189,8 +227,7 @@ class IsaacsimEnv:
 
         for cam in self.cameras:
             try:
-                obs[cam.name] = cam.get_current_frame()['rgba'][:, :, :3].copy(
-                )
+                obs[cam.name] = self.get_camera_rgb(cam)
             except Exception as e:
                 print(f"Failed to fetch frame from camera {cam.name}: {e}")
                 # Fall back to an empty observation when frame retrieval fails.
