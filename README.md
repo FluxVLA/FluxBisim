@@ -153,6 +153,24 @@ cd /path/to/FluxVLA
 
 The task ID is inferred from the configuration file name by `scripts/fluxbisim_eval.sh`, so make sure the configuration matches the evaluation task.
 
+#### Evaluation pacing
+
+FluxBisim evaluates action chunks in fast lockstep by default. Each action
+still advances one physics step and renders one frame, but the bridge does not
+sleep to match wall-clock time. The policy must publish a complete action
+chunk without per-action sleeps and wait for the matching `/env/chunk_done`
+message before sending the next chunk.
+
+Use real-time pacing when visualization or downstream tools require it:
+
+```bash
+PYTHON_BIN=/path/to/install_dir/isaac-sim-4.5.0/python.sh \
+  ./fluxbisim_benchmark.sh pick_place_banana \
+  --realtime --control-rate 10
+```
+
+Set `FLUXBISIM_HEADLESS=0` to launch Isaac Sim with its GUI.
+
 ## 🙏 Acknowledgements
 
 This project builds on the contributions of the following open-source projects and communities: [YCB Benchmark](https://www.ycbbenchmarks.com/), [Lightwheel SimReady](https://simready.com/), [X-Humanoid ArtVIP](https://huggingface.co/datasets/X-Humanoid/ArtVIP), and [Nvidia Omniverse USD](https://docs.omniverse.nvidia.com/usd/latest/index.html). If we missed your project or contribution, please open an issue or pull request so we can properly acknowledge it.

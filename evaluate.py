@@ -13,19 +13,25 @@
 # limitations under the License.
 """Evaluation entry point for Isaac Sim with a ROS bridge.
 
-Launches Isaac Sim in headless mode, bridges observations/actions between the
-simulator and a VLA policy over ROS, and runs a configurable number of
+Launches Isaac Sim in headless or GUI mode, bridges observations/actions
+between the simulator and a VLA policy over ROS, and runs configurable
 evaluation episodes for a given task.
 """
 
+import os
+
 from omni.isaac.kit import SimulationApp
 
-sim_app = SimulationApp({'headless': True})
+headless = os.environ.get('FLUXBISIM_HEADLESS', '1').lower() not in {
+    '0', 'false', 'no'
+}
+sim_app = SimulationApp({'headless': headless})
 
 import argparse  # noqa: E402
-import os  # noqa: E402
 import signal  # noqa: E402
 import sys  # noqa: E402
+import threading  # noqa: E402
+import time  # noqa: E402
 import traceback  # noqa: E402
 
 import cv2  # noqa: E402
@@ -128,6 +134,8 @@ class IsaacSimROSBridge:
         num_episodes: int,
         save_images: bool,
         chunk_size: int,
+        realtime: bool,
+        control_rate: float,
     ):
         """Initialize the ROS node, the Isaac Sim environment and IO buffers.
 
@@ -137,9 +145,13 @@ class IsaacSimROSBridge:
             num_episodes: Total number of episodes to evaluate.
             save_images: If True, save head-camera frames to disk.
             chunk_size: Number of actions contained in one VLA action chunk.
+            realtime: Pace action execution against wall-clock time.
+            control_rate: Wall-clock action rate used in realtime mode.
         """
         rospy.init_node('isaacsim_ros_bridge', anonymous=True)
-        self.rate = rospy.Rate(10)
+        self.realtime = realtime
+        self.control_rate = control_rate
+        self.rate = rospy.Rate(control_rate) if realtime else None
 
         with open(config_path, 'r', encoding='utf-8') as f:
             self.config = yaml.safe_load(f)
@@ -151,6 +163,15 @@ class IsaacSimROSBridge:
         self.num_episodes = num_episodes
         self.save_images = save_images
         self.chunk_size = chunk_size
+
+        # Buffer trajectory points by action index. In fast mode this event
+        # wakes the loop as soon as a ROS callback adds a command, instead of
+        # polling or sleeping at a fixed control rate.
+        self.pending_joint_commands = {}
+        self.current_chunk_id = None
+        self.executed_chunk_actions = 0
+        self.current_chunk_started_at = None
+        self.command_event = threading.Event()
 
         self.env = IsaacsimEnv(self.config)
         self.env.reset()
@@ -173,11 +194,6 @@ class IsaacSimROSBridge:
 
         self._setup_publishers()
         self._setup_subscribers()
-
-        # Pending commands keyed by action index inside the current chunk.
-        self.pending_joint_commands = {}
-        self.current_chunk_id = None
-        self.executed_chunk_actions = 0
 
         self.left_joint_names = [f"llink{i}" for i in range(1, 8)]
         self.right_joint_names = [f"rlink{i}" for i in range(1, 8)]
@@ -468,6 +484,7 @@ class IsaacSimROSBridge:
                 self.current_chunk_id = chunk_id
                 self.executed_chunk_actions = 0
                 self.pending_joint_commands.clear()
+                self.current_chunk_started_at = time.perf_counter()
             elif chunk_id != self.current_chunk_id:
                 rospy.logwarn(
                     f"Ignoring {arm_name} command for chunk {chunk_id}; "  # noqa: E702
@@ -484,6 +501,7 @@ class IsaacSimROSBridge:
             action_commands = self.pending_joint_commands.setdefault(
                 action_idx, {})
             action_commands[arm_key] = joint_positions.copy()
+            self.command_event.set()
         except Exception as e:
             rospy.logwarn(f"Error processing {arm_name} joint state: {e}")
             rospy.logwarn(traceback.format_exc())
@@ -540,9 +558,15 @@ class IsaacSimROSBridge:
             chunk_completed = self.executed_chunk_actions >= self.chunk_size
             completed_chunk_id = self.current_chunk_id if chunk_completed else None
             if chunk_completed:
+                elapsed = time.perf_counter() - self.current_chunk_started_at
+                step_rate = self.chunk_size / max(elapsed, 1e-9)
+                rospy.loginfo(
+                    f"Chunk {completed_chunk_id} executed {self.chunk_size} "
+                    f"actions in {elapsed:.3f}s ({step_rate:.1f} steps/s)")
                 self.pending_joint_commands.clear()
                 self.current_chunk_id = None
                 self.executed_chunk_actions = 0
+                self.current_chunk_started_at = None
 
             return True, chunk_completed, completed_chunk_id
 
@@ -560,6 +584,32 @@ class IsaacSimROSBridge:
         self.pending_joint_commands.clear()
         self.current_chunk_id = None
         self.executed_chunk_actions = 0
+        self.current_chunk_started_at = None
+        self.command_event.clear()
+
+    def _next_action_ready(self):
+        """Return whether both arms of the next action are buffered."""
+        if self.current_chunk_id is None:
+            return False
+        commands = self.pending_joint_commands.get(
+            self.executed_chunk_actions, {})
+        return commands.get('left') is not None and commands.get(
+            'right') is not None
+
+    def _pace_loop(self, action_applied=False):
+        """Pace realtime mode or wait efficiently for a fast-mode command."""
+        if self.rate is not None:
+            self.rate.sleep()
+            return
+
+        if action_applied:
+            return
+
+        # Avoid a busy loop while the policy is performing inference. Clear
+        # before checking the predicate so a racing callback wakes us.
+        self.command_event.clear()
+        if not self._next_action_ready():
+            self.command_event.wait(timeout=0.1)
 
     def reset_environment(self):
         """Reset the simulation environment and wait for it to stabilize."""
@@ -646,8 +696,12 @@ class IsaacSimROSBridge:
 
     def run(self):
         """Run the evaluation loop until the episode budget is exhausted."""
+        execution_mode = (
+            f"realtime ({self.control_rate:g} Hz)"
+            if self.realtime else "fast lockstep (no wall-clock rate limit)")
         rospy.loginfo(f"Starting evaluation: max_steps={self.max_steps}, "
-                      f"num_episodes={self.num_episodes}")
+                      f"num_episodes={self.num_episodes}, "
+                      f"mode={execution_mode}")
 
         episode = 0
         step = 0
@@ -684,7 +738,7 @@ class IsaacSimROSBridge:
                             statistics_printed = True
                             break
 
-                        self.rate.sleep()
+                        self._pace_loop()
                         continue
 
                     if step >= self.max_steps:
@@ -705,7 +759,7 @@ class IsaacSimROSBridge:
                             statistics_printed = True
                             break
 
-                        self.rate.sleep()
+                        self._pace_loop()
                         continue
 
                     timestamp = rospy.Time.now()
@@ -718,7 +772,7 @@ class IsaacSimROSBridge:
                     self.publish_images(obs, timestamp)
                     self.publish_joint_states(obs, timestamp)
 
-                self.rate.sleep()
+                self._pace_loop(action_applied=action_applied)
 
             except rospy.ROSInterruptException:
                 rospy.loginfo('ROS interrupt received, exiting ...')
@@ -726,7 +780,7 @@ class IsaacSimROSBridge:
             except Exception as e:
                 rospy.logerr(f"Error in main loop: {e}")
                 rospy.logerr(traceback.format_exc())
-                self.rate.sleep()
+                self._pace_loop()
 
         if success_list and not statistics_printed:
             rospy.loginfo('Printing statistics before exit:')
@@ -814,7 +868,21 @@ def main():
         default=32,
         help='Fixed number of actions in each VLA action chunk',
     )
+    parser.add_argument(
+        '--realtime',
+        action='store_true',
+        help='Pace actions against wall-clock time (disabled by default)',
+    )
+    parser.add_argument(
+        '--control-rate',
+        type=float,
+        default=10.0,
+        help='Action rate used only with --realtime (default: 10 Hz)',
+    )
     args = parser.parse_args()
+
+    if args.control_rate <= 0:
+        parser.error('--control-rate must be positive')
 
     signal.signal(signal.SIGINT, signal_handler)
     signal.signal(signal.SIGTERM, signal_handler)
@@ -862,6 +930,8 @@ def main():
             num_episodes=args.num_episodes,
             save_images=args.save_images,
             chunk_size=args.chunk_size,
+            realtime=args.realtime,
+            control_rate=args.control_rate,
         )
         bridge.run()
     except KeyboardInterrupt:
