@@ -110,6 +110,10 @@ benchmark_python data_collect/pick_place_fruit/fruit_pick_place_collect.py \
 
 Data collected automatically by `FluxBisim` is saved in HDF5 format. To use it for `FluxVLA` training, convert it to the LeRobot Dataset v2.1 format by following the [data conversion guide](https://github.com/FluxVLA/FluxVLA/blob/main/docs/data_convert.md).
 
+## Optional G1 whole-body manipulation
+
+The [G1 bottle placement guide](docs/g1_wbc.md) covers PICO demonstrations, SONIC motion tokens, FluxVLA training, and closed-loop evaluation in the kitchen. This optional workflow uses Isaac Sim 6 in a separate environment. The five dual-arm tasks below continue to use Isaac Sim 4.5.0.
+
 ## 📊 Benchmark
 
 ### Leaderboard
